@@ -3290,6 +3290,10 @@ describe('WebStandardStreamableHTTPServerTransport SSE keep-alive', () => {
         });
     }
 
+    function withSession(sessionId: string, extra?: Record<string, string>): Record<string, string> {
+        return { 'mcp-session-id': sessionId, 'mcp-protocol-version': '2025-11-25', ...extra };
+    }
+
     async function createTransport(options?: { keepAliveMs?: number }): Promise<{
         transport: WebStandardStreamableHTTPServerTransport;
         sessionId: string;
@@ -3444,6 +3448,119 @@ describe('WebStandardStreamableHTTPServerTransport SSE keep-alive', () => {
         await vi.advanceTimersByTimeAsync(15000);
         const { value } = await reader.read();
         expect(new TextDecoder().decode(value)).toBe(': keepalive\n\n');
+
+        await transport.close();
+    });
+
+    it.each([Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
+        'should disable keep-alive for invalid keepAliveMs %s instead of arming a clamped interval',
+        async keepAliveMs => {
+            const { transport, sessionId } = await createTransport({ keepAliveMs });
+
+            const response = await transport.handleRequest(req('GET', { headers: withSession(sessionId) }));
+            expect(response.status).toBe(200);
+
+            // No timer may be armed: setInterval with a NaN/out-of-range delay
+            // is clamped by Node to ~1ms and would flood the stream with
+            // keep-alive frames.
+            expect(vi.getTimerCount()).toBe(0);
+            const reader = response.body!.getReader();
+            await vi.advanceTimersByTimeAsync(60000);
+            const raced = await Promise.race([reader.read(), Promise.resolve('pending')]);
+            expect(raced).toBe('pending');
+
+            await transport.close();
+        }
+    );
+
+    it('should not arm keep-alive when the transport closes during an event-store replay await', async () => {
+        let releaseReplay: (() => void) | undefined;
+        const eventStore: EventStore = {
+            async storeEvent(): Promise<EventId> {
+                return 'evt-1';
+            },
+            async replayEventsAfter(): Promise<StreamId> {
+                await new Promise<void>(resolve => {
+                    releaseReplay = resolve;
+                });
+                return '_GET_stream';
+            }
+        };
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), eventStore });
+        await new McpServer({ name: 'test-server', version: '1.0.0' }).connect(transport);
+        const initResponse = await transport.handleRequest(req('POST', { body: TEST_MESSAGES.initialize }));
+        const sessionId = initResponse.headers.get('mcp-session-id') as string;
+
+        // Enter replayEvents and park on the replayEventsAfter await
+        const pendingGet = transport.handleRequest(req('GET', { headers: { ...withSession(sessionId), 'Last-Event-ID': 'evt-1' } }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(releaseReplay).toBeDefined();
+
+        // Close the transport mid-await, then let the replay continuation run
+        await transport.close();
+        releaseReplay?.();
+        const replayResponse = await pendingGet;
+
+        // The deferred continuation must not have armed a timer close() can never sweep
+        expect(vi.getTimerCount()).toBe(0);
+
+        // The continuation must not re-register the stream on the closed
+        // transport: the client observes stream end instead of hanging on a
+        // dead session, and a later resume isn't 409-blocked by a stale entry.
+        const { done } = await replayResponse.body!.getReader().read();
+        expect(done).toBe(true);
+        const internals = transport as unknown as { _streamMapping: Map<string, unknown> };
+        expect(internals._streamMapping.size).toBe(0);
+    });
+
+    it('should not leak a keep-alive timer when the priming event write fails on a POST SSE stream', async () => {
+        // Healthy during initialization, then the store starts failing — the
+        // tool call's priming event write must reject inside handlePostRequest
+        let storeFails = false;
+        const eventStore: EventStore = {
+            async storeEvent(): Promise<EventId> {
+                if (storeFails) {
+                    throw new Error('event store unavailable');
+                }
+                return `evt-${randomUUID()}`;
+            },
+            async replayEventsAfter(): Promise<StreamId> {
+                return 'stream-1';
+            }
+        };
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), eventStore });
+        const mcpServer = new McpServer({ name: 'test-server', version: '1.0.0' });
+        mcpServer.registerTool('noop', { description: 'noop' }, async () => ({ content: [] }));
+        await mcpServer.connect(transport);
+
+        const initResponse = await transport.handleRequest(req('POST', { body: TEST_MESSAGES.initialize }));
+        expect(initResponse.status).toBe(200);
+        const sessionId = initResponse.headers.get('mcp-session-id') as string;
+        // Let the init response finish sending (its send() stores an event and
+        // then cleans up the init stream's keep-alive) before failing the store
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+        storeFails = true;
+
+        await transport.handleRequest(
+            req('POST', {
+                body: { jsonrpc: '2.0', method: 'tools/call', params: { name: 'noop', arguments: {} }, id: 'call-1' },
+                headers: withSession(sessionId)
+            })
+        );
+
+        // The discarded stream must not carry a permanently-firing timer
+        expect(vi.getTimerCount()).toBe(0);
+
+        // The stream bookkeeping registered before the failed priming write
+        // must be reclaimed too: repeated failures during an event-store
+        // outage must not accrete orphaned stream entries or request mappings.
+        const internals = transport as unknown as {
+            _streamMapping: Map<string, unknown>;
+            _requestToStreamMapping: Map<unknown, string>;
+        };
+        expect(internals._streamMapping.size).toBe(0);
+        expect(internals._requestToStreamMapping.size).toBe(0);
 
         await transport.close();
     });
