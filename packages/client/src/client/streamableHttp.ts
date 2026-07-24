@@ -323,6 +323,9 @@ export class StreamableHTTPClientTransport implements Transport {
     private _serverRetryMs?: number; // Server-provided retry delay from SSE retry field
     private readonly _reconnectionScheduler?: ReconnectionScheduler;
     private _cancelReconnection?: () => void;
+    private _pendingAuthPromise?: Promise<void>;
+    private _authResolve?: () => void;
+    private _authReject?: (error: Error) => void;
 
     onclose?: () => void;
     onerror?: (error: Error) => void;
@@ -358,6 +361,22 @@ export class StreamableHTTPClientTransport implements Transport {
         this._reconnectionScheduler = opts?.reconnectionScheduler;
         this._onInsufficientScope = opts?.onInsufficientScope ?? 'reauthorize';
         this._maxStepUpRetries = Math.max(0, opts?.maxStepUpRetries ?? DEFAULT_MAX_STEP_UP_RETRIES);
+    }
+
+    private async _handleAuthResult(result: 'AUTHORIZED' | 'REDIRECT'): Promise<void> {
+        if (result === 'REDIRECT') {
+            if (!this._pendingAuthPromise) {
+                this._pendingAuthPromise = new Promise<void>((resolve, reject) => {
+                    this._authResolve = resolve;
+                    this._authReject = reject;
+                });
+            }
+            await this._pendingAuthPromise;
+            return;
+        }
+        if (result !== 'AUTHORIZED') {
+            throw new UnauthorizedError();
+        }
     }
 
     /**
@@ -542,6 +561,20 @@ export class StreamableHTTPClientTransport implements Transport {
                         this._scope = computeScopeUnion(this._scope, scope);
                     }
 
+                    if (this._oauthProvider && !isAuthRetry) {
+                        const result = await auth(this._oauthProvider, {
+                            serverUrl: this._url,
+                            resourceMetadataUrl: this._resourceMetadataUrl,
+                            scope: this._scope,
+                            fetchFn: this._fetch ?? globalThis.fetch,
+                            skipIssuerMetadataValidation: this._skipIssuerMetadataValidation
+                        });
+                        await response.text?.().catch(() => {});
+                        await this._handleAuthResult(result);
+                        // Purposely _not_ awaited, so we don't call onerror twice
+                        return this._startOrAuthSse(options, true, stepUpRetries);
+                    }
+
                     if (this._authProvider.onUnauthorized && !isAuthRetry) {
                         await this._authProvider.onUnauthorized({
                             response,
@@ -570,9 +603,7 @@ export class StreamableHTTPClientTransport implements Transport {
                             { scope, resourceMetadataUrl, errorDescription, statusText: response.statusText, text },
                             stepUpRetries
                         );
-                        if (result !== 'AUTHORIZED') {
-                            throw new UnauthorizedError();
-                        }
+                        await this._handleAuthResult(result);
                         return this._startOrAuthSse(options, isAuthRetry, stepUpRetries + 1);
                     }
                 }
@@ -867,17 +898,30 @@ export class StreamableHTTPClientTransport implements Transport {
             { fetchFn: this._fetchWithInit, resourceMetadataUrl: this._resourceMetadataUrl }
         );
 
-        const result = await auth(this._oauthProvider, {
-            serverUrl: this._url,
-            authorizationCode,
-            iss: issParam,
-            resourceMetadataUrl: this._resourceMetadataUrl,
-            scope: this._scope,
-            fetchFn: this._fetchWithInit,
-            skipIssuerMetadataValidation: this._skipIssuerMetadataValidation
-        });
-        if (result !== 'AUTHORIZED') {
-            throw new UnauthorizedError('Failed to authorize');
+        try {
+            const result = await auth(this._oauthProvider, {
+                serverUrl: this._url,
+                authorizationCode,
+                iss: issParam,
+                resourceMetadataUrl: this._resourceMetadataUrl,
+                scope: this._scope,
+                fetchFn: this._fetchWithInit,
+                skipIssuerMetadataValidation: this._skipIssuerMetadataValidation
+            });
+            if (result !== 'AUTHORIZED') {
+                const err = new UnauthorizedError('Failed to authorize');
+                this._authReject?.(err);
+                throw err;
+            }
+            this._authResolve?.();
+        } catch (error) {
+            const err = error instanceof Error ? error : new Error(String(error));
+            this._authReject?.(err);
+            throw error;
+        } finally {
+            this._pendingAuthPromise = undefined;
+            this._authResolve = undefined;
+            this._authReject = undefined;
         }
     }
 
@@ -887,6 +931,14 @@ export class StreamableHTTPClientTransport implements Transport {
         } finally {
             this._cancelReconnection = undefined;
             this._abortController?.abort();
+            
+            if (this._authReject) {
+                this._authReject(new Error('Transport closed'));
+                this._pendingAuthPromise = undefined;
+                this._authResolve = undefined;
+                this._authReject = undefined;
+            }
+            
             this.onclose?.();
         }
     }
@@ -996,6 +1048,20 @@ export class StreamableHTTPClientTransport implements Transport {
                         this._scope = computeScopeUnion(this._scope, scope);
                     }
 
+                    if (this._oauthProvider && !isAuthRetry) {
+                        const result = await auth(this._oauthProvider, {
+                            serverUrl: this._url,
+                            resourceMetadataUrl: this._resourceMetadataUrl,
+                            scope: this._scope,
+                            fetchFn: this._fetch ?? globalThis.fetch,
+                            skipIssuerMetadataValidation: this._skipIssuerMetadataValidation
+                        });
+                        await response.text?.().catch(() => {});
+                        await this._handleAuthResult(result);
+                        // Purposely _not_ awaited, so we don't call onerror twice
+                        return this._send(message, options, true, stepUpRetries);
+                    }
+
                     if (this._authProvider.onUnauthorized && !isAuthRetry) {
                         await this._authProvider.onUnauthorized({
                             response,
@@ -1026,9 +1092,7 @@ export class StreamableHTTPClientTransport implements Transport {
                             { scope, resourceMetadataUrl, errorDescription, statusText: response.statusText, text },
                             stepUpRetries
                         );
-                        if (result !== 'AUTHORIZED') {
-                            throw new UnauthorizedError();
-                        }
+                        await this._handleAuthResult(result);
                         return this._send(message, options, isAuthRetry, stepUpRetries + 1);
                     }
                 }

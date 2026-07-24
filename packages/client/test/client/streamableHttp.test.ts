@@ -22,7 +22,9 @@ describe('StreamableHTTPClientTransport', () => {
             clientInformation: vi.fn(() => ({ client_id: 'test-client-id', client_secret: 'test-client-secret' })),
             tokens: vi.fn(),
             saveTokens: vi.fn(),
-            redirectToAuthorization: vi.fn(),
+            redirectToAuthorization: vi.fn(async () => {
+                throw new UnauthorizedError('Failed to authorize');
+            }),
             saveCodeVerifier: vi.fn(),
             codeVerifier: vi.fn(),
             invalidateCredentials: vi.fn()
